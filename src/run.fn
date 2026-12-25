@@ -213,7 +213,7 @@ W transferable
         clock = clock { written = now heard = now asked = 0 }
     }
     while true {
-        const room = whole.desk.room(whole.talk.Terms().Room)
+        const room = openRoom<S, J, E, A, W>(whole.talk, whole.desk)
         const fault = read<S, J, E, A, W>(
             &whole.talk,
             &line.current,
@@ -255,7 +255,7 @@ W transferable
             const late = Loss.Line(reason = .Timeout)
             return .Some(lostBy<S, J, E>($whole, $late))
         }
-        const isOpen = whole.desk.room(whole.talk.Terms().Room) > 0
+        const isOpen = openRoom<S, J, E, A, W>(whole.talk, whole.desk) > 0
         const waiting = spawn wait<S, J, E>($next, $whole, isOpen, left)
         const waited = $waiting.wait()
         const heard { line as after whole as rest news } = waited
@@ -285,6 +285,16 @@ W transferable
         line = fresh
     }
     .None
+}
+
+// Returns how many events may gather in the protocol.
+fn openRoom<S Talk<J, E, A, W>, J, E, A, W>(
+    talk S,
+    desk desk<J, E>
+) usize {
+    const all usize = 1073741824
+    if talk.IsBusy() return all
+    desk.room(talk.Terms().Room)
 }
 
 fn lostBy<S, J, E>($whole whole<S, J, E>, $loss Loss) lost<S, J, E> {
@@ -386,7 +396,8 @@ W transferable
     const ends { jobs into taken } = ends
     var known = talk
     var held = desk
-    while true {
+    const all = known.Terms().Room
+    while held.room(all) > 0 {
         const next = nextEvent<S, J, E, A, W>(&known)
         const event = next else {
             break

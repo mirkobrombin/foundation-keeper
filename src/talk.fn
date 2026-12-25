@@ -20,8 +20,8 @@ contract Talk<J, E, A, W> {
     // Goes on with a new connection. Returns the event that tells it.
     fn Resume(&self, $word W, &out octets.Octets) E
 
-    // Takes in what has come, as long as it is whole and there is room for
-    // the events. Returns why the connection cannot go on, or nothing.
+    // Takes in what has come, as long as it is whole and no more than `room`
+    // events wait here. Returns why the connection cannot go on, or nothing.
     fn Read(
         &self,
         &line stream.Stream,
@@ -53,6 +53,13 @@ contract Talk<J, E, A, W> {
 
     // Returns how the connection shall be kept. It may change.
     fn Terms(self) Terms
+
+    // Tells that somebody waits for an answer of the other side. Then reading
+    // goes on even without room for events, for it may be the reader who
+    // waits. The events that are too many stay here until they are asked for.
+    fn IsBusy(self) bool {
+        false
+    }
 }
 
 // A new connection, and what the other side has said.

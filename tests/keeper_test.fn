@@ -24,6 +24,7 @@ struct lines implements Talk<question, String, String, String> {
     events vec.Vec<String>
     ready vec.Vec<Due<String>>
     isOver bool
+    isPatient bool
 
     fn Connect(self) Task<Result<Fresh<String>, String>> {
         spawn dial(self.port)
@@ -94,6 +95,10 @@ struct lines implements Talk<question, String, String, String> {
             Room = 4
         }
     }
+
+    fn IsBusy(self) bool {
+        self.isPatient && !self.asked.IsEmpty()
+    }
 }
 
 methods lines {
@@ -143,7 +148,11 @@ fn started($script fakeserver.Script) fakeserver.Server {
     out
 }
 
-fn keep(port u64, silence time.Duration) Kept<question, String> {
+fn keep(
+    port u64,
+    silence time.Duration,
+    isPatient bool
+) Kept<question, String> {
     const dialing = spawn dial(port)
     const dialed = $dialing.wait()
     const fresh = dialed else reason {
@@ -157,6 +166,7 @@ fn keep(port u64, silence time.Duration) Kept<question, String> {
         events = vec.New<String>()
         ready = vec.New<Due<String>>()
         isOver = false
+        isPatient = isPatient
     }
     var hello = octets.New()
     hello.AddText("hello " + Word + "\n")
@@ -207,7 +217,7 @@ test "jobs and events share a connection" {
     script.SendText("=B\n")
     script.ExpectText("bye\n")
     const fakeserver.Server { Host Port Done } = started($script)
-    const kept = keep(Port, time.Seconds(0))
+    const kept = keep(Port, time.Seconds(0), false)
     const Kept { Jobs Events Running } = kept
     const first = spawn askFor(Jobs.clone(), "a")
     expect($first.wait() == "A")
@@ -238,7 +248,7 @@ test "a slow reader does not stop the answers" {
     script.ExpectText("?b\n")
     script.ExpectText("#\n")
     const fakeserver.Server { Host Port Done } = started($script)
-    const kept = keep(Port, time.Milliseconds(400))
+    const kept = keep(Port, time.Milliseconds(400), false)
     const Kept { Jobs Events Running } = kept
     const first = spawn askFor(Jobs.clone(), "a")
     expect($first.wait() == "A")
@@ -268,7 +278,7 @@ test "a lost connection comes back" {
     script.ExpectEnd()
     script.SendText("four\n!x\nx\n")
     const fakeserver.Server { Host Port Done } = started($script)
-    const kept = keep(Port, time.Milliseconds(400))
+    const kept = keep(Port, time.Milliseconds(400), false)
     const Kept { Jobs Events Running } = kept
     const asking = spawn askFor(Jobs.clone(), "a")
     expect($asking.wait() == "A")
@@ -300,4 +310,26 @@ test "the clock" {
     const fourth = clock.tick(1351, 400, 50, false)
     expect(!fourth.isAsking && fourth.left == 251)
     expect(clock.tick(9999, 0, 50, true).left > 1000000)
+}
+
+test "a reader may wait for an answer" {
+    var script = fakeserver.NewScript()
+    script.SendText("one\n")
+    script.ExpectText("hello one\n")
+    script.SendText("!1\n!2\n!3\n!4\n!5\n!6\n!7\n")
+    script.ExpectText("?a\n")
+    script.SendText("!8\n=A\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const kept = keep(Port, time.Seconds(0), true)
+    const Kept { Jobs Events Running } = kept
+    // There is no room for all events, and yet the answer comes.
+    const asking = spawn askFor(Jobs.clone(), "a")
+    expect($asking.wait() == "A")
+    const reading = spawn readSome($Events, 8)
+    const read = $reading.wait()
+    const heardOf { events words } = read
+    expect(words == "1;2;3;4;5;6;7;8;")
+    expect($Done.wait() == "")
+    discard events
+    discard Running
 }
