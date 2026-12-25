@@ -1,0 +1,303 @@
+package keeper
+
+import fakeserver
+import octets
+import std.concurrent
+import std.time
+import stream
+import vec
+
+// A question, and who waits for the answer.
+@concurrent.Transferable()
+struct question {
+    words String
+    reply Sender<String>
+}
+
+// A small protocol in lines: `?word` asks and `=word` answers, `!word` is an
+// event, `#` asks whether the other side is there, and `x` ends all.
+@concurrent.Transferable()
+struct lines implements Talk<question, String, String, String> {
+    port u64
+    silence time.Duration
+    asked vec.Vec<question>
+    events vec.Vec<String>
+    ready vec.Vec<Due<String>>
+    isOver bool
+
+    fn Connect(self) Task<Result<Fresh<String>, String>> {
+        spawn dial(self.port)
+    }
+
+    // Asks again what has no answer.
+    fn Resume(&self, $word String, &out octets.Octets) String {
+        self.asked.Each(fn(at usize, one question) void capture(&out) {
+            out.AddText("?" + one.words + "\n")
+        })
+        "back " + word
+    }
+
+    fn Read(
+        &self,
+        &line stream.Stream,
+        room usize,
+        &out octets.Octets
+    ) Option<String> {
+        while self.events.Len() < room {
+            const end = line.Held.Find(10, line.From) else {
+                return .None
+            }
+            const words = textOf(line.Take(end - line.From))
+            line.Skip(1)
+            if words == "x" {
+                self.isOver = true
+                return .Some("over")
+            }
+            if words == "bad" return .Some("damaged")
+            self.enter(words)
+        }
+        .None
+    }
+
+    fn Start(&self, $job question, &out octets.Octets) void {
+        out.AddText("?" + job.words + "\n")
+        self.asked.Push($job)
+    }
+
+    fn Ask(&self, &out octets.Octets) void {
+        out.AddText("#\n")
+    }
+
+    fn Event(&self) Option<String> {
+        self.events.Remove(0)
+    }
+
+    fn Answer(&self) Option<Due<String>> {
+        self.ready.Remove(0)
+    }
+
+    fn Written(&self, fault Option<stream.Error>) void {}
+
+    fn Lost(&self, loss Loss) Verdict<String> {
+        const event = "lost: " + Reason(loss)
+        Verdict<String> { Event = event IsLast = self.isOver }
+    }
+
+    fn Leave(&self, &out octets.Octets) void {
+        out.AddText("bye\n")
+    }
+
+    fn Terms(self) Terms {
+        Terms {
+            Silence = self.silence
+            Patience = time.Milliseconds(200)
+            Room = 4
+        }
+    }
+}
+
+methods lines {
+    fn enter(&self, words String) void {
+        const data = octets.FromText(words)
+        if data.At(0) == 33 {
+            self.events.Push(textOf(data.Part(1, data.Len())))
+            return
+        }
+        if data.At(0) != 61 return
+        const first = self.asked.Remove(0) else {
+            return
+        }
+        const question { words as unused reply } = first
+        const answer = textOf(data.Part(1, data.Len()))
+        self.ready.Push(Due<String> { Reply = reply Answer = answer })
+    }
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return "?"
+    }
+    out
+}
+
+// Connects, and waits for the greeting.
+task dial(port u64) Result<Fresh<String>, String> {
+    const dialing = stream.Dial(stream.To("127.0.0.1", port))
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(stream.Reason(reason))
+    }
+    const reading = line.Line(100)
+    const read = $reading.wait()
+    const found = read else reason {
+        return .Err(stream.Reason(reason))
+    }
+    const stream.Line { Stream Data } = found
+    .Ok(Fresh<String> { Line = Stream Word = textOf(Data) })
+}
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn keep(port u64, silence time.Duration) Kept<question, String> {
+    const dialing = spawn dial(port)
+    const dialed = $dialing.wait()
+    const fresh = dialed else reason {
+        panic(reason)
+    }
+    const Fresh { Line Word } = fresh
+    const talk = lines {
+        port = port
+        silence = silence
+        asked = vec.New<question>()
+        events = vec.New<String>()
+        ready = vec.New<Due<String>>()
+        isOver = false
+    }
+    var hello = octets.New()
+    hello.AddText("hello " + Word + "\n")
+    Keep<lines, question, String, String, String>($talk, $Line, $hello)
+}
+
+task askFor($jobs Sender<question>, $words String) String {
+    const Channel { sender receiver } = channel<String>(1)
+    const sent = jobs.send(question { words = words reply = sender })
+    sent else {
+        return "gone"
+    }
+    const received = receiver.receive()
+    discard jobs
+    const answer = received else {
+        return "gone"
+    }
+    answer
+}
+
+// Reads some events, and tells them in one line.
+task readSome($events Receiver<String>, count usize) heardOf {
+    var out = ""
+    var left = count
+    while left > 0 {
+        const received = events.receive()
+        const event = received else {
+            out += "end"
+            break
+        }
+        out += event + ";"
+        left -= 1
+    }
+    heardOf { events = events words = out }
+}
+
+struct heardOf {
+    events Receiver<String>
+    words String
+}
+
+test "jobs and events share a connection" {
+    var script = fakeserver.NewScript()
+    script.SendText("one\n")
+    script.ExpectText("hello one\n?a\n")
+    script.SendText("!x\n=A\n!y\n")
+    script.ExpectText("?b\n")
+    script.SendText("=B\n")
+    script.ExpectText("bye\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const kept = keep(Port, time.Seconds(0))
+    const Kept { Jobs Events Running } = kept
+    const first = spawn askFor(Jobs.clone(), "a")
+    expect($first.wait() == "A")
+    const second = spawn askFor(Jobs.clone(), "b")
+    expect($second.wait() == "B")
+    letGo($Jobs)
+    const reading = spawn readSome($Events, 3)
+    const read = $reading.wait()
+    const heardOf { events words } = read
+    const ending = Running.Wait()
+    $ending.wait()
+    expect(words == "x;y;end")
+    expect($Done.wait() == "")
+    discard events
+}
+
+fn letGo($jobs Sender<question>) void {
+    discard jobs
+}
+
+test "a slow reader does not stop the answers" {
+    var script = fakeserver.NewScript()
+    script.SendText("one\n")
+    script.ExpectText("hello one\n?a\n")
+    script.SendText("=A\n!1\n!2\n!3\n!4\n!5\n!6\n=B\n")
+    // There is no room for the fifth event, but what the engine has to say
+    // still arrives.
+    script.ExpectText("?b\n")
+    script.ExpectText("#\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const kept = keep(Port, time.Milliseconds(400))
+    const Kept { Jobs Events Running } = kept
+    const first = spawn askFor(Jobs.clone(), "a")
+    expect($first.wait() == "A")
+    const second = spawn askFor(Jobs.clone(), "b")
+    expect($Done.wait() == "")
+    const reading = spawn readSome($Events, 6)
+    const read = $reading.wait()
+    const heardOf { events words } = read
+    expect(words == "1;2;3;4;5;6;")
+    expect($second.wait() == "B")
+    discard events
+    discard Running
+}
+
+test "a lost connection comes back" {
+    var script = fakeserver.NewScript()
+    script.SendText("one\n")
+    script.ExpectText("hello one\n?a\n")
+    script.Leave()
+    script.SendText("two\n")
+    script.ExpectText("?a\n")
+    script.SendText("=A\nbad\n")
+    script.Leave()
+    // The server says nothing for too long.
+    script.SendText("three\n")
+    script.ExpectText("#\n")
+    script.ExpectEnd()
+    script.SendText("four\n!x\nx\n")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const kept = keep(Port, time.Milliseconds(400))
+    const Kept { Jobs Events Running } = kept
+    const asking = spawn askFor(Jobs.clone(), "a")
+    expect($asking.wait() == "A")
+    const reading = spawn readSome($Events, 9)
+    const read = $reading.wait()
+    const heardOf { events words } = read
+    const early = "lost: the connection has ended;back two;"
+    const middle = "lost: damaged;back three;lost: it took too long;"
+    expect(words == early + middle + "back four;x;lost: over;end")
+    const ending = Running.Wait()
+    $ending.wait()
+    const late = spawn askFor(Jobs.clone(), "b")
+    expect($late.wait() == "gone")
+    discard Done
+    discard events
+}
+
+test "the clock" {
+    var clock = clock { written = 1000 heard = 1000 asked = 0 }
+    const first = clock.tick(1000, 400, 50, true)
+    expect(!first.isAsking && first.left == 301)
+    const second = clock.tick(1301, 400, 50, true)
+    expect(second.isAsking && second.left == 50 && clock.asked == 1301)
+    clock.written = 1301
+    const third = clock.tick(1311, 400, 50, true)
+    expect(!third.isAsking && third.left == 40)
+    expect(clock.tick(1351, 400, 50, true).left == 0)
+    // Nobody reads, so nobody can say that the other side is silent.
+    const fourth = clock.tick(1351, 400, 50, false)
+    expect(!fourth.isAsking && fourth.left == 251)
+    expect(clock.tick(9999, 0, 50, true).left > 1000000)
+}

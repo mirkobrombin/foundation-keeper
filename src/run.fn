@@ -1,0 +1,547 @@
+package keeper
+
+import octets
+import std.concurrent
+import stream
+
+// All that outlives a connection.
+@concurrent.Transferable()
+struct whole<S, J, E> {
+    talk S
+    desk desk<J, E>
+    ends ends<J, E>
+}
+
+// A connection that listens.
+@concurrent.Transferable()
+struct line {
+    current own stream.Stream
+    arrivals Receiver<stream.Arrival>
+    listening own stream.Listening
+    clock clock
+}
+
+struct lost<S, J, E> {
+    whole whole<S, J, E>
+    loss Loss
+}
+
+// Runs until nobody needs the connection any more.
+task run<
+S transferable Talk<J, E, A, W>,
+J transferable,
+E transferable,
+A transferable,
+W transferable
+>(
+    $talk S,
+    $start own stream.Stream,
+    $hello octets.Octets,
+    $ends ends<J, E>
+) void {
+    var whole = whole<S, J, E> {
+        talk = talk
+        desk = newDesk<J, E>()
+        ends = ends
+    }
+    var next Option<own stream.Stream> = .Some(start)
+    var out = hello
+    while true {
+        const before = replace next with .None
+        const current = before else {
+            return
+        }
+        const serving = spawn serve<S, J, E, A, W>($current, $whole, $out)
+        const served = $serving.wait()
+        const end = served else {
+            return
+        }
+        const lost { whole as rest loss } = end
+        whole = rest
+        const verdict = lose<S, J, E, A, W>(&whole.talk, loss)
+        const Verdict { Event IsLast } = verdict
+        whole.desk.tell($Event)
+        const passing = spawn passNews<S, J, E>($whole)
+        const passed = $passing.wait()
+        const told = passed else {
+            return
+        }
+        if IsLast return
+        const returning = spawn again<S, J, E, A, W>($told)
+        const returned = $returning.wait()
+        const back = returned else {
+            return
+        }
+        const found { whole as same fresh } = back
+        const Fresh { Line Word } = fresh
+        whole = same
+        out = octets.New()
+        const event = resume<S, J, E, A, W>(&whole.talk, $Word, &out)
+        whole.desk.tell($event)
+        while !whole.desk.later.IsEmpty() {
+            const job = whole.desk.later.Remove(0) else {
+                break
+            }
+            begin<S, J, E, A, W>(&whole.talk, $job, &out)
+        }
+        next = .Some(Line)
+    }
+}
+
+fn lose<S Talk<J, E, A, W>, J, E, A, W>(&talk S, loss Loss) Verdict<E> {
+    talk.Lost(loss)
+}
+
+fn resume<S Talk<J, E, A, W>, J, E, A, W>(
+    &talk S,
+    $word W,
+    &out octets.Octets
+) E {
+    talk.Resume($word, &out)
+}
+
+struct found<S, J, E, W> {
+    whole whole<S, J, E>
+    fresh Fresh<W>
+}
+
+// Tries to connect until it works. The other side may be away for long, so it
+// asks less and less often.
+task again<
+S transferable Talk<J, E, A, W>,
+J transferable,
+E transferable,
+A transferable,
+W transferable
+>($start whole<S, J, E>) Option<found<S, J, E, W>> {
+    var whole = start
+    var pause u64 = 100000000
+    while true {
+        const resting = spawn rest<S, J, E>($whole, pause)
+        const rested = $resting.wait()
+        const same = rested else {
+            return .None
+        }
+        whole = same
+        const connecting = whole.talk.Connect()
+        const connected = $connecting.wait()
+        match connected {
+            Ok(fresh): {
+                return .Some(found<S, J, E, W> {
+                    whole = whole
+                    fresh = fresh
+                })
+            }
+            Err(reason): {
+                if pause < 10000000000 {
+                    pause *= 2
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Waits for some time, and collects the jobs that come. Returns nothing when
+// nobody needs the connection any more.
+task rest<S transferable, J transferable, E transferable>(
+    $start whole<S, J, E>,
+    pause u64
+) Option<whole<S, J, E>> {
+    const whole { talk desk ends } = start
+    const ends { jobs into taken } = ends
+    var known = desk
+    const until = nowIs() + pause
+    var now = nowIs()
+    while now < until {
+        const left = until - now
+        var fresh Option<J> = .None
+        var isTaken = false
+        select {
+            const one = jobs.receive(): {
+                fresh = .Some(one)
+            }
+            const gone = taken.receive(): {
+                isTaken = gone
+            }
+            timeout left: {}
+            else error: {
+                return .None
+            }
+        }
+        if isTaken {
+            known.release()
+        }
+        match fresh {
+            Some(one): known.later.Push($one)
+            None: {}
+        }
+        now = nowIs()
+    }
+    .Some(whole<S, J, E> {
+        talk = talk
+        desk = known
+        ends = ends<J, E> { jobs = jobs into = into taken = taken }
+    })
+}
+
+// Serves one connection until it is lost. Returns nothing when nobody needs it
+// any more.
+task serve<
+S transferable Talk<J, E, A, W>,
+J transferable,
+E transferable,
+A transferable,
+W transferable
+>(
+    $start own stream.Stream,
+    $all whole<S, J, E>,
+    $hello octets.Octets
+) Option<lost<S, J, E>> {
+    var whole = all
+    var out = hello
+    const begun = start.Listen()
+    const live = begun else reason {
+        return .Some(lostBy<S, J, E>($whole, .Line(reason = reason)))
+    }
+    const stream.Live { Stream Arrivals Listening } = live
+    const now = nowIs()
+    var line = line {
+        current = Stream
+        arrivals = Arrivals
+        listening = Listening
+        clock = clock { written = now heard = now asked = 0 }
+    }
+    while true {
+        const room = whole.desk.room(whole.talk.Terms().Room)
+        const fault = read<S, J, E, A, W>(
+            &whole.talk,
+            &line.current,
+            room,
+            &out
+        )
+        const left = ask<S, J, E, A, W>(
+            &whole.talk,
+            &line.clock,
+            room > 0,
+            &out
+        )
+        const writing = spawn write($line, $out)
+        const written = $writing.wait()
+        out = octets.New()
+        const next = written else reason {
+            const copy = Option.Some(stream.CopyError(reason))
+            tellWritten<S, J, E, A, W>(&whole.talk, copy)
+            const giving = spawn giveAll<S, J, E, A, W>($whole)
+            const same = $giving.wait()
+            return .Some(lostBy<S, J, E>($same, .Line(reason = reason)))
+        }
+        tellWritten<S, J, E, A, W>(&whole.talk, .None)
+        const giving = spawn giveAll<S, J, E, A, W>($whole)
+        const given = $giving.wait()
+        const passing = spawn passAll<S, J, E, A, W>($given)
+        const passed = $passing.wait()
+        const same = passed else {
+            return .None
+        }
+        whole = same
+        match fault {
+            Some(reason): {
+                return .Some(lostBy<S, J, E>($whole, .Talk(reason = reason)))
+            }
+            None: {}
+        }
+        if left == 0 {
+            const late = Loss.Line(reason = .Timeout)
+            return .Some(lostBy<S, J, E>($whole, $late))
+        }
+        const isOpen = whole.desk.room(whole.talk.Terms().Room) > 0
+        const waiting = spawn wait<S, J, E>($next, $whole, isOpen, left)
+        const waited = $waiting.wait()
+        const heard { line as after whole as rest news } = waited
+        whole = rest
+        var arrival Option<stream.Arrival> = .None
+        match news {
+            Came(one): {
+                arrival = .Some(one)
+            }
+            Asked(job): begin<S, J, E, A, W>(&whole.talk, $job, &out)
+            Taken: whole.desk.release()
+            Nothing: {}
+            Over: {
+                leave<S, J, E, A, W>(&whole.talk, &out)
+                const leaving = spawn write($after, $out)
+                const left = $leaving.wait()
+                // The connection ends either way.
+                discard left
+                return .None
+            }
+        }
+        const entering = spawn enter($after, $arrival)
+        const entered = $entering.wait()
+        const fresh = entered else reason {
+            return .Some(lostBy<S, J, E>($whole, .Line(reason = reason)))
+        }
+        line = fresh
+    }
+    .None
+}
+
+fn lostBy<S, J, E>($whole whole<S, J, E>, $loss Loss) lost<S, J, E> {
+    lost<S, J, E> { whole = whole loss = loss }
+}
+
+fn read<S Talk<J, E, A, W>, J, E, A, W>(
+    &talk S,
+    &from stream.Stream,
+    room usize,
+    &out octets.Octets
+) Option<String> {
+    if room == 0 return .None
+    talk.Read(&from, room, &out)
+}
+
+// Asks the other side whether it is there when it is time to. Returns how long
+// nothing has to be done, or 0 when it does not answer.
+fn ask<S Talk<J, E, A, W>, J, E, A, W>(
+    &talk S,
+    &clock clock,
+    isReading bool,
+    &out octets.Octets
+) u64 {
+    const terms = talk.Terms()
+    const silence = nanosecondsOf(terms.Silence)
+    const patience = nanosecondsOf(terms.Patience)
+    const tick = clock.tick(nowIs(), silence, patience, isReading)
+    if tick.isAsking {
+        talk.Ask(&out)
+    }
+    tick.left
+}
+
+fn begin<S Talk<J, E, A, W>, J, E, A, W>(
+    &talk S,
+    $job J,
+    &out octets.Octets
+) void {
+    talk.Start($job, &out)
+}
+
+fn leave<S Talk<J, E, A, W>, J, E, A, W>(&talk S, &out octets.Octets) void {
+    talk.Leave(&out)
+}
+
+fn tellWritten<S Talk<J, E, A, W>, J, E, A, W>(
+    &talk S,
+    fault Option<stream.Error>
+) void {
+    talk.Written(fault)
+}
+
+fn nextAnswer<S Talk<J, E, A, W>, J, E, A, W>(&talk S) Option<Due<A>> {
+    talk.Answer()
+}
+
+fn nextEvent<S Talk<J, E, A, W>, J, E, A, W>(&talk S) Option<E> {
+    talk.Event()
+}
+
+// Gives all answers to those who wait.
+task giveAll<
+S transferable Talk<J, E, A, W>,
+J transferable,
+E transferable,
+A transferable,
+W transferable
+>($start whole<S, J, E>) whole<S, J, E> {
+    var whole = start
+    while true {
+        const next = nextAnswer<S, J, E, A, W>(&whole.talk)
+        const due = next else {
+            break
+        }
+        const Due { Reply Answer } = due
+        // Whoever asked may have gone in the meantime.
+        discard Reply.send($Answer)
+    }
+    whole
+}
+
+// Passes the events on to the reader. Returns nothing when there is none any
+// more.
+task passAll<
+S transferable Talk<J, E, A, W>,
+J transferable,
+E transferable,
+A transferable,
+W transferable
+>($start whole<S, J, E>) Option<whole<S, J, E>> {
+    // News are older than what the connection has brought since.
+    const telling = spawn passNews<S, J, E>($start)
+    const told = $telling.wait()
+    const rest = told else {
+        return .None
+    }
+    const whole { talk desk ends } = rest
+    const ends { jobs into taken } = ends
+    var known = talk
+    var held = desk
+    while true {
+        const next = nextEvent<S, J, E, A, W>(&known)
+        const event = next else {
+            break
+        }
+        const sent = into.send($event)
+        sent else {
+            return .None
+        }
+        held.hold(false)
+    }
+    .Some(whole<S, J, E> {
+        talk = known
+        desk = held
+        ends = ends<J, E> { jobs = jobs into = into taken = taken }
+    })
+}
+
+// Passes news about the connection on, as far as there is room.
+task passNews<S transferable, J transferable, E transferable>(
+    $start whole<S, J, E>
+) Option<whole<S, J, E>> {
+    const whole { talk desk ends } = start
+    const ends { jobs into taken } = ends
+    var held = desk
+    while held.newsHeld() < extraRoom() {
+        const event = held.news.Remove(0) else {
+            break
+        }
+        const sent = into.send($event)
+        sent else {
+            return .None
+        }
+        held.hold(true)
+    }
+    .Some(whole<S, J, E> {
+        talk = talk
+        desk = held
+        ends = ends<J, E> { jobs = jobs into = into taken = taken }
+    })
+}
+
+task write(
+    $line line,
+    $data octets.Octets
+) Result<line, stream.Error> {
+    if data.IsEmpty() return .Ok(line)
+    const line { current arrivals listening clock } = line
+    const writing = current.Write($data)
+    const written = $writing.wait()
+    const next = written else reason {
+        return .Err(reason)
+    }
+    var times = clock
+    times.written = nowIs()
+    .Ok(line {
+        current = next
+        arrivals = arrivals
+        listening = listening
+        clock = times
+    })
+}
+
+task enter(
+    $line line,
+    $arrival Option<stream.Arrival>
+) Result<line, stream.Error> {
+    const one = arrival else {
+        return .Ok(line)
+    }
+    const line { current arrivals listening clock } = line
+    const entering = current.Enter($one)
+    const entered = $entering.wait()
+    const next = entered else reason {
+        return .Err(reason)
+    }
+    var times = clock
+    times.heard = nowIs()
+    times.asked = 0
+    .Ok(line {
+        current = next
+        arrivals = arrivals
+        listening = listening
+        clock = times
+    })
+}
+
+// What has happened next.
+enum news<J> {
+    Came(arrival stream.Arrival)
+    Asked(job J)
+    Taken
+    Nothing
+    Over
+}
+
+struct heard<S, J, E> {
+    line line
+    whole whole<S, J, E>
+    news news<J>
+}
+
+// Waits for the next thing to do. Without room for events it does not look at
+// the connection.
+task wait<S transferable, J transferable, E transferable>(
+    $line line,
+    $start whole<S, J, E>,
+    isOpen bool,
+    limit u64
+) heard<S, J, E> {
+    const line { current arrivals listening clock } = line
+    const whole { talk desk ends } = start
+    const ends { jobs into taken } = ends
+    var news news<J> = .Nothing
+    if isOpen {
+        select {
+            const one = arrivals.receive(): {
+                news = .Came(arrival = one)
+            }
+            const one = jobs.receive(): {
+                news = .Asked(job = one)
+            }
+            const one = taken.receive(): {
+                news = .Taken
+            }
+            timeout limit: {}
+            else error: {
+                news = .Over
+            }
+        }
+    } else {
+        select {
+            const one = jobs.receive(): {
+                news = .Asked(job = one)
+            }
+            const one = taken.receive(): {
+                news = .Taken
+            }
+            timeout limit: {}
+            else error: {
+                news = .Over
+            }
+        }
+    }
+    heard<S, J, E> {
+        line = line {
+            current = current
+            arrivals = arrivals
+            listening = listening
+            clock = clock
+        }
+        whole = whole<S, J, E> {
+            talk = talk
+            desk = desk
+            ends = ends<J, E> { jobs = jobs into = into taken = taken }
+        }
+        news = news
+    }
+}

@@ -1,0 +1,108 @@
+package keeper
+
+import octets
+import std.concurrent
+import std.text
+import std.time
+import stream
+
+// What a protocol does with a connection that is kept for it. It holds all it
+// knows, and never waits: bytes for the other side go into `out`, and events
+// and answers stay in it until they are asked for.
+//
+// `J` is a job that somebody asks for, `E` an event for the reader, `A` an
+// answer for somebody who waits, and `W` what the other side says when a
+// connection starts.
+contract Talk<J, E, A, W> {
+    // Connects again, and goes through all that comes before the first job.
+    fn Connect(self) Task<Result<Fresh<W>, String>>
+
+    // Goes on with a new connection. Returns the event that tells it.
+    fn Resume(&self, $word W, &out octets.Octets) E
+
+    // Takes in what has come, as long as it is whole and there is room for
+    // the events. Returns why the connection cannot go on, or nothing.
+    fn Read(
+        &self,
+        &line stream.Stream,
+        room usize,
+        &out octets.Octets
+    ) Option<String>
+
+    // Starts a job.
+    fn Start(&self, $job J, &out octets.Octets) void
+
+    // Asks the other side whether it is still there. Any bytes count as an
+    // answer.
+    fn Ask(&self, &out octets.Octets) void
+
+    // Gives the next event for the reader.
+    fn Event(&self) Option<E>
+
+    // Gives the next answer for somebody who waits.
+    fn Answer(&self) Option<Due<A>>
+
+    // Tells that all bytes so far were written, or why they were not.
+    fn Written(&self, fault Option<stream.Error>) void
+
+    // Tells that the connection is lost. Returns what to do.
+    fn Lost(&self, loss Loss) Verdict<E>
+
+    // Says goodbye, when nobody needs the connection any more.
+    fn Leave(&self, &out octets.Octets) void
+
+    // Returns how the connection shall be kept. It may change.
+    fn Terms(self) Terms
+}
+
+// A new connection, and what the other side has said.
+@concurrent.Transferable()
+struct Fresh<W> {
+    // Holds the connection.
+    Line own stream.Stream
+    // Holds what the other side has said.
+    Word W
+}
+
+// An answer, and who waits for it.
+@concurrent.Transferable()
+struct Due<A> {
+    // Holds who waits. Its channel must have room for the answer.
+    Reply Sender<A>
+    // Holds the answer.
+    Answer A
+}
+
+// Why a connection is lost.
+enum Loss {
+    // The connection itself has failed or was silent for too long.
+    Line(reason stream.Error)
+    // `Read` found that it cannot go on. Holds what it said.
+    Talk(reason String)
+}
+
+// Tells why a connection is lost, for people.
+fn Reason(loss Loss) String {
+    match loss {
+        Line(reason): stream.Reason(reason)
+        Talk(reason): text.Copy(reason)
+    }
+}
+
+// What to do after a lost connection.
+struct Verdict<E> {
+    // Holds what the reader is told.
+    Event E
+    // Tells to give up instead of connecting again.
+    IsLast bool
+}
+
+// How a connection is kept.
+struct Terms {
+    // Holds the longest silence of either side, or zero for any.
+    Silence time.Duration
+    // Holds how long to wait for an answer to `Ask`.
+    Patience time.Duration
+    // Holds how many events from the other side may wait for the reader.
+    Room usize
+}

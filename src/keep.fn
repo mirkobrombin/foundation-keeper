@@ -1,0 +1,66 @@
+package keeper
+
+import octets
+import std.concurrent
+import stream
+import valve
+
+// A connection that is kept.
+struct Kept<J, E> {
+    // Takes jobs. Give other tasks a clone of it. The connection ends when all
+    // clones are gone, so whoever waits for an answer should hold one.
+    Jobs Sender<J>
+    // Gives the events, in order. When nobody takes them, nothing more is read
+    // and the other side has to wait. Dropping it ends the connection.
+    Events Receiver<E>
+    // Holds the tasks behind it. Keep it as long as you need them.
+    Running own Running
+}
+
+// The tasks behind a connection.
+struct Running {
+    main Task<void>
+    passing Task<void>
+
+    // Waits until all jobs are gone and the other side was told goodbye.
+    // Events that nobody has taken by then are dropped.
+    fn Wait($self) Task<void> {
+        const Running { main passing } = self
+        spawn waitFor($main, $passing)
+    }
+}
+
+task waitFor($main Task<void>, $passing Task<void>) void {
+    $main.wait()
+    // What is left is of no use any more.
+    discard passing
+}
+
+// The channels of the engine.
+@concurrent.Transferable()
+struct ends<J, E> {
+    jobs Receiver<J>
+    into Sender<E>
+    taken Receiver<bool>
+}
+
+// Keeps a connection for a protocol. `hello` holds bytes to send first.
+fn Keep<
+S transferable Talk<J, E, A, W>,
+J transferable,
+E transferable,
+A transferable,
+W transferable
+>($talk S, $line own stream.Stream, $hello octets.Octets) Kept<J, E> {
+    const terms = talk.Terms()
+    const gate = valve.New<E>(terms.Room + extraRoom())
+    const valve.Valve { Room Into Taken Out Passing } = gate
+    const Channel { sender receiver } = channel<J>(16)
+    const ends = ends<J, E> { jobs = receiver into = Into taken = Taken }
+    const main = spawn run<S, J, E, A, W>($talk, $line, $hello, $ends)
+    Kept<J, E> {
+        Jobs = sender
+        Events = Out
+        Running = own Running { main = main passing = Passing }
+    }
+}
