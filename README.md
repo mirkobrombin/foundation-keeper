@@ -10,7 +10,7 @@ A protocol says what the bytes mean. All the rest is the same everywhere, and `k
 - It gets a lost connection back, asking less and less often, and keeps the jobs that come in the meantime.
 - It stops reading when nobody takes the events, so that the other side slows down, and still says that it is there.
   While somebody waits for an answer it reads on, for that may be the reader.
-- It says goodbye when nobody needs the connection any more.
+- It says goodbye when nobody needs the connection any more, and lets the other side end it, so that nothing written last is lost.
 
 The protocol is a struct that implements the contract `Talk`. Its methods never wait: `Read` takes in what has come, `Start`
 begins a job, `Event` and `Answer` give what has gathered, and `Resume` goes on with a new connection. So a protocol can be tested

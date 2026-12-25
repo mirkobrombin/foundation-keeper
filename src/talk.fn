@@ -48,7 +48,9 @@ contract Talk<J, E, A, W> {
     // Tells that the connection is lost. Returns what to do.
     fn Lost(&self, loss Loss) Verdict<E>
 
-    // Says goodbye, when nobody needs the connection any more.
+    // Says goodbye, when nobody needs the connection any more. The other side
+    // then ends the connection, and has five seconds to do so. Without a
+    // goodbye the connection ends at once.
     fn Leave(&self, &out octets.Octets) void
 
     // Returns how the connection shall be kept. It may change.

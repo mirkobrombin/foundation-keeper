@@ -216,6 +216,7 @@ test "jobs and events share a connection" {
     script.ExpectText("?b\n")
     script.SendText("=B\n")
     script.ExpectText("bye\n")
+    script.SendText("!late\n")
     const fakeserver.Server { Host Port Done } = started($script)
     const kept = keep(Port, time.Seconds(0), false)
     const Kept { Jobs Events Running } = kept

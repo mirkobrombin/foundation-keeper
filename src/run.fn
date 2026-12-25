@@ -269,11 +269,10 @@ W transferable
             Taken: whole.desk.release()
             Nothing: {}
             Over: {
-                leave<S, J, E, A, W>(&whole.talk, &out)
-                const leaving = spawn write($after, $out)
-                const left = $leaving.wait()
-                // The connection ends either way.
-                discard left
+                var goodbye = octets.New()
+                leave<S, J, E, A, W>(&whole.talk, &goodbye)
+                const leaving = spawn part($after, $out, $goodbye)
+                $leaving.wait()
                 return .None
             }
         }
@@ -458,6 +457,64 @@ task write(
         listening = listening
         clock = times
     })
+}
+
+// Says goodbye and waits a while until the other side ends the connection.
+// Ending it here while bytes are still coming could take back what was
+// written last. Without a goodbye the other side does not know that it shall
+// end anything.
+task part($line line, $data octets.Octets, $goodbye octets.Octets) void {
+    const isSilent = goodbye.IsEmpty()
+    var out = data
+    out.Add(goodbye)
+    const writing = spawn write($line, $out)
+    const written = $writing.wait()
+    const last = written else {
+        return
+    }
+    if isSilent return
+    const until = nowIs() + 5000000000
+    var current = last
+    while nowIs() < until {
+        const hearing = spawn hear($current, until - nowIs())
+        const heard = $hearing.wait()
+        const next = heard else {
+            return
+        }
+        current = next
+    }
+}
+
+// Drops what comes next. Returns nothing when nothing comes any more.
+task hear($line line, limit u64) Option<line> {
+    const line { current arrivals listening clock } = line
+    var arrival Option<stream.Arrival> = .None
+    select {
+        const one = arrivals.receive(): {
+            arrival = .Some(one)
+        }
+        timeout limit: {}
+        else error: {}
+    }
+    const came = arrival else {
+        return .None
+    }
+    const entering = spawn enter(
+        line {
+        current = current
+        arrivals = arrivals
+        listening = listening
+        clock = clock
+    },
+        .Some(came)
+    )
+    const entered = $entering.wait()
+    const after = entered else {
+        return .None
+    }
+    var next = after
+    next.current.Skip(next.current.Len())
+    .Some(next)
 }
 
 task enter(
